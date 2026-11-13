@@ -7,8 +7,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 mod beat;
+mod follow;
 #[cfg(target_os = "linux")]
 mod linux;
+mod meter;
 mod rhythm;
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod stub;
@@ -178,8 +180,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {
-}
+impl std::error::Error for Error {}
 
 pub fn supported() -> bool {
     imp::SUPPORTED

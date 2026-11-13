@@ -10,11 +10,9 @@ use libpulse_binding::sample::{Format, Spec};
 use libpulse_binding::stream::Direction;
 use libpulse_simple_binding::Simple;
 
+use super::follow::{BeatCtl, BeatFollow};
+use super::meter::Meter;
 use super::{Error, Sample, TICK};
-
-mod beat;
-
-use beat::{BeatCtl, BeatFollow};
 
 pub const SUPPORTED: bool = true;
 
@@ -23,8 +21,6 @@ const CHANNELS: u8 = 2;
 const CHECK_SINK: Duration = Duration::from_secs(2);
 /// 模型大约每 20 ms 出一拍状态。读得比这更碎，只为少在声卡缓冲里多等。
 const HOP: Duration = Duration::from_millis(5);
-const RMS_WINDOW: usize = 20;
-const FAST_WINDOW: usize = 6;
 
 pub struct Capture {
     stop: Arc<AtomicBool>,
@@ -110,10 +106,11 @@ fn run(
         Err(_) => return,
     };
     let mut buf = vec![0u8; hop_bytes()];
+    let mut pcm = Vec::new();
     let mut checked = Instant::now();
-    let mut follow = BeatFollow::new(Arc::clone(&beat));
+    let mut follow = BeatFollow::new(Arc::clone(&beat), RATE, u16::from(CHANNELS));
     let mut seq = 0u64;
-    let mut meter = Meter::default();
+    let mut meter = Meter::new(RATE, u16::from(CHANNELS));
 
     while !stop.load(Ordering::Relaxed) {
         if checked.elapsed() >= CHECK_SINK {
@@ -144,8 +141,9 @@ fn run(
             continue;
         }
 
-        let (rms, rms_fast) = meter.push(&buf);
-        let (_fast, downbeat, beat_hit, beat_lag_ms) = follow.feed(&buf);
+        decode(&buf, &mut pcm);
+        let (rms, rms_fast) = meter.push(&pcm);
+        let (_fast, downbeat, beat_hit, beat_lag_ms) = follow.feed(&pcm);
         seq = seq.wrapping_add(1);
         let latch = beat.on.load(Ordering::Relaxed);
         store(
@@ -216,44 +214,12 @@ fn hop_bytes() -> usize {
     frames * CHANNELS as usize * 4
 }
 
-#[derive(Default)]
-struct Meter {
-    hops: std::collections::VecDeque<(f32, u32)>,
-}
-
-impl Meter {
-    /// 每小块立刻进来。对外的响度仍是最近 100 ms，快响度是最近 30 ms。
-    fn push(&mut self, bytes: &[u8]) -> (f32, f32) {
-        self.hops.push_back(energy(bytes));
-        while self.hops.len() > RMS_WINDOW {
-            self.hops.pop_front();
-        }
-        let rms = mix(self.hops.iter().copied());
-        let skip = self.hops.len().saturating_sub(FAST_WINDOW);
-        let rms_fast = mix(self.hops.iter().copied().skip(skip));
-        (rms, rms_fast)
-    }
-}
-
-fn energy(bytes: &[u8]) -> (f32, u32) {
-    let mut sum = 0.0f32;
-    let mut n = 0u32;
+fn decode(bytes: &[u8], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(bytes.len() / 4);
     for chunk in bytes.chunks_exact(4) {
-        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        sum += sample * sample;
-        n += 1;
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
-    (sum, n)
-}
-
-fn mix(hops: impl Iterator<Item = (f32, u32)>) -> f32 {
-    let mut sum = 0.0f32;
-    let mut n = 0u32;
-    for (energy, count) in hops {
-        sum += energy;
-        n += count;
-    }
-    if n == 0 { 0.0 } else { (sum / n as f32).sqrt() }
 }
 
 fn default_monitor() -> Result<String, Error> {

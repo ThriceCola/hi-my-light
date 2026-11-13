@@ -6,8 +6,6 @@ use std::time::{Duration, Instant};
 
 use beatnet_rs::{BeatNet, BeatNetConfig};
 
-use super::{CHANNELS, RATE};
-
 pub struct BeatCtl {
     pub on: AtomicBool,
     pub ready: AtomicBool,
@@ -62,18 +60,20 @@ pub struct BeatFollow {
     retry_at: Option<Instant>,
     cursor: u64,
     gap: bool,
-    pcm: Vec<f32>,
+    rate: u32,
+    channels: u16,
 }
 
 impl BeatFollow {
-    pub fn new(ctl: Arc<BeatCtl>) -> Self {
+    pub fn new(ctl: Arc<BeatCtl>, rate: u32, channels: u16) -> Self {
         Self {
             ctl,
             net: None,
             retry_at: None,
             cursor: 0,
             gap: false,
-            pcm: Vec::new(),
+            rate,
+            channels: channels.max(1),
         }
     }
 
@@ -81,20 +81,19 @@ impl BeatFollow {
         self.gap = true;
     }
 
-    /// 返回 (约 30ms 尾部 RMS, 重拍, 弱拍, 这一拍相对音频末尾的延迟毫秒)。
-    pub fn feed(&mut self, bytes: &[u8]) -> (f32, bool, bool, Option<u32>) {
-        decode(bytes, &mut self.pcm);
-        let rms_fast = tail_rms(&self.pcm);
+    /// `pcm` 是交错 f32。返回 (约 30ms 尾部 RMS, 重拍, 弱拍, 这一拍相对音频末尾的延迟毫秒)。
+    pub fn feed(&mut self, pcm: &[f32]) -> (f32, bool, bool, Option<u32>) {
+        let rms_fast = tail_rms(pcm, self.rate, self.channels);
         if !self.ctl.on.load(Ordering::Relaxed) {
             self.gap = true;
-            self.cursor = self.cursor.saturating_add(frames(&self.pcm));
+            self.cursor = self.cursor.saturating_add(frames(pcm, self.channels));
             return (rms_fast, false, false, None);
         }
         if self.net.is_none() {
             self.ensure_model();
         }
         let Some(net) = self.net.as_mut() else {
-            self.cursor = self.cursor.saturating_add(frames(&self.pcm));
+            self.cursor = self.cursor.saturating_add(frames(pcm, self.channels));
             self.gap = true;
             return (rms_fast, false, false, None);
         };
@@ -105,16 +104,16 @@ impl BeatFollow {
             net.discontinuity(self.cursor);
             self.gap = false;
         }
-        if self.pcm.iter().any(|sample| !sample.is_finite()) {
+        if pcm.iter().any(|sample| !sample.is_finite()) {
             self.gap = true;
-            self.cursor = self.cursor.saturating_add(frames(&self.pcm));
+            self.cursor = self.cursor.saturating_add(frames(pcm, self.channels));
             return (rms_fast, false, false, None);
         }
         let mut downbeat = false;
         let mut beat = false;
         let mut event_at: Option<f64> = None;
         let mut lag = None;
-        match net.process(&self.pcm, |frame| {
+        match net.process(pcm, |frame| {
             if let Some(event) = frame.event {
                 event_at = Some(event.time);
                 if event.downbeat {
@@ -125,9 +124,9 @@ impl BeatFollow {
             }
         }) {
             Ok(()) => {
-                self.cursor = self.cursor.saturating_add(frames(&self.pcm));
+                self.cursor = self.cursor.saturating_add(frames(pcm, self.channels));
                 lag = event_at.map(|time| {
-                    let end = self.cursor as f64 / f64::from(RATE);
+                    let end = self.cursor as f64 / f64::from(self.rate);
                     ((end - time) * 1000.0).max(0.0).round() as u32
                 });
             }
@@ -148,8 +147,8 @@ impl BeatFollow {
             return;
         }
         match BeatNet::new(BeatNetConfig {
-            sample_rate: RATE,
-            channels: u16::from(CHANNELS),
+            sample_rate: self.rate,
+            channels: self.channels,
             ..BeatNetConfig::default()
         }) {
             Ok(net) => {
@@ -166,20 +165,12 @@ impl BeatFollow {
     }
 }
 
-fn frames(pcm: &[f32]) -> u64 {
-    (pcm.len() / usize::from(CHANNELS)) as u64
+fn frames(pcm: &[f32], channels: u16) -> u64 {
+    (pcm.len() / usize::from(channels.max(1))) as u64
 }
 
-fn decode(bytes: &[u8], out: &mut Vec<f32>) {
-    out.clear();
-    out.reserve(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-}
-
-fn tail_rms(pcm: &[f32]) -> f32 {
-    let window = (RATE as usize) * 30 / 1000 * usize::from(CHANNELS);
+fn tail_rms(pcm: &[f32], rate: u32, channels: u16) -> f32 {
+    let window = (rate as usize) * 30 / 1000 * usize::from(channels.max(1));
     let start = pcm.len().saturating_sub(window);
-    super::super::rms_f32(&pcm[start..])
+    super::rms_f32(&pcm[start..])
 }
