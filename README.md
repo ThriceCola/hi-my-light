@@ -10,7 +10,9 @@
 
 如果你也是相同设备的话，那就一起用一下吧
 
-![img](docs/img/ahomepage.png)
+![music png](docs/img/music.png)
+
+![pure img](docs/img/pure.png)
 
 # 使用方法
 
