@@ -1,8 +1,9 @@
 use std::time::Duration;
 
+use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, Context, IntoElement, ParentElement, Styled, canvas, div, prelude::*,
-    px,
+    Animation, AnimationExt, Context, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, canvas, div, px,
 };
 
 use crate::chrome::connecting_overlay;
@@ -51,15 +52,30 @@ pub fn render_stage(
     let audio_rms = preview.audio_rms;
     let audio_beat = preview.audio_beat;
     let audio_length = preview.audio_length;
+    let pure = this.pure;
 
     div()
         .id("stage")
         .relative()
-        .flex_none()
         .w_full()
-        .h(px(STAGE_H))
-        .px_6()
-        .pt_4()
+        .when(pure, |stage| {
+            stage.flex_1().min_h(px(0.)).px_6().pt_6().pb_5()
+        })
+        .when(!pure, |stage| {
+            stage.flex_none().h(px(STAGE_H)).px_6().pt_4()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.pure {
+                this.arm_pure_confirm(cx);
+            } else {
+                this.pure = true;
+                this.pure_confirm = false;
+            }
+            this.hsv_open = false;
+            this.beat_open = false;
+            cx.notify();
+        }))
         .child(
             div()
                 .id("halo-canvas")

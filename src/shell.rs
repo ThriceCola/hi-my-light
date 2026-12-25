@@ -1,6 +1,7 @@
+use gpui::prelude::*;
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px, rgb,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 
 use crate::chrome::{TitleDrag, brand, disconnecting_overlay, frame, titlebar};
@@ -22,6 +23,7 @@ pub struct ShellView {
     close_prompt: bool,
     remember_close: bool,
     _observe: Subscription,
+    _home_observe: Subscription,
     _appearance: Subscription,
 }
 
@@ -39,6 +41,7 @@ impl ShellView {
             devices.update(cx, |view, cx| view.enter(cx));
         }
         let observe = cx.observe(&service, |_, _, cx| cx.notify());
+        let home_observe = cx.observe(&home, |_, _, cx| cx.notify());
         let appearance = cx.observe_window_appearance(window, |_, window, _| {
             window.refresh();
         });
@@ -63,6 +66,7 @@ impl ShellView {
             close_prompt: false,
             remember_close: true,
             _observe: observe,
+            _home_observe: home_observe,
             _appearance: appearance,
         }
     }
@@ -153,6 +157,7 @@ impl Render for ShellView {
         let page = self.page;
         let prompt = self.close_prompt && !quitting;
         let remember = self.remember_close;
+        let show_chrome = self.home.read(cx).chrome_visible();
 
         let controls = window.window_controls();
         let overlay = if prompt || quitting {
@@ -192,25 +197,27 @@ impl Render for ShellView {
                     .flex()
                     .gap_2()
                     .items_center()
-                    .child(status_pill(connected, scanning))
-                    .child(nav_chip(
-                        "nav-home",
-                        "主页",
-                        page == Page::Home,
-                        cx.listener(|this, _, _, cx| this.show_page(Page::Home, cx)),
-                    ))
-                    .child(nav_chip(
-                        "nav-devices",
-                        "设备",
-                        page == Page::Devices,
-                        cx.listener(|this, _, _, cx| this.show_page(Page::Devices, cx)),
-                    ))
-                    .child(nav_chip(
-                        "nav-settings",
-                        "设置",
-                        page == Page::Settings,
-                        cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)),
-                    )),
+                    .when(show_chrome, |row| {
+                        row.child(status_pill(connected, scanning))
+                            .child(nav_chip(
+                                "nav-home",
+                                "主页",
+                                page == Page::Home,
+                                cx.listener(|this, _, _, cx| this.show_page(Page::Home, cx)),
+                            ))
+                            .child(nav_chip(
+                                "nav-devices",
+                                "设备",
+                                page == Page::Devices,
+                                cx.listener(|this, _, _, cx| this.show_page(Page::Devices, cx)),
+                            ))
+                            .child(nav_chip(
+                                "nav-settings",
+                                "设置",
+                                page == Page::Settings,
+                                cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)),
+                            ))
+                    }),
                 cx,
             ),
             div().flex_1().min_h(px(0.)).child(match page {

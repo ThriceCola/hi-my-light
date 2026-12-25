@@ -1,6 +1,6 @@
+use gpui::prelude::*;
 use gpui::{
-    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::*, px,
+    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, px,
 };
 
 use hi_my_light::EffectGroup;
@@ -15,6 +15,7 @@ mod drag;
 mod front;
 mod page;
 mod preview;
+mod pure;
 mod rear;
 mod slider;
 mod stage;
@@ -45,6 +46,9 @@ pub struct HomeView {
     sv_hue: f32,
     hsv_open: bool,
     beat_open: bool,
+    pure: bool,
+    pure_confirm: bool,
+    pure_confirm_seq: u64,
     _observe: Subscription,
 }
 
@@ -68,8 +72,33 @@ impl HomeView {
             sv_hue,
             hsv_open: false,
             beat_open: false,
+            pure: false,
+            pure_confirm: false,
+            pure_confirm_seq: 0,
             _observe: observe,
         }
+    }
+
+    pub fn chrome_visible(&self) -> bool {
+        !self.pure || self.pure_confirm
+    }
+
+    fn arm_pure_confirm(&mut self, cx: &mut Context<Self>) {
+        self.pure_confirm = true;
+        self.pure_confirm_seq = self.pure_confirm_seq.wrapping_add(1);
+        let seq = self.pure_confirm_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pure_confirm_seq == seq && this.pure_confirm {
+                    this.pure_confirm = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
@@ -99,12 +128,21 @@ impl Render for HomeView {
             .min_h(px(0.))
             .overflow_y_scroll()
             .child(page::render(self, connecting, cx))
+            .when(self.pure && self.pure_confirm, |root| {
+                root.child(pure::confirm_bar(cx))
+            })
             .when(
-                self.hsv_open && self.face == Face::Rear && self.rear_pane == RearPane::Solid,
+                !self.pure
+                    && self.hsv_open
+                    && self.face == Face::Rear
+                    && self.rear_pane == RearPane::Solid,
                 |root| root.child(rear::hsv_popover(self, cx)),
             )
             .when(
-                self.beat_open && self.face == Face::Rear && self.rear_pane == RearPane::Audio,
+                !self.pure
+                    && self.beat_open
+                    && self.face == Face::Rear
+                    && self.rear_pane == RearPane::Audio,
                 |root| root.child(rear::beat_popover(self, cx)),
             )
     }

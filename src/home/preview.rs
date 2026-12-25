@@ -1,14 +1,14 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, size};
+use gpui::{Bounds, Pixels, Point, Window, fill, point, px, rgb, size};
 
 use hi_my_light::{Effect, Rgb};
 
 use crate::lamp::RearLook;
 use crate::theme::{INK, glow_from_kelvin, lerp_rgb, tone};
 
-const BAR_H: f32 = 8.0;
+const BAR_H: f32 = 9.0;
 
 const DUSTY_RED: Rgb = Rgb::new(0xFF, 0x8A, 0x78);
 const DUSTY_GREEN: Rgb = Rgb::new(0x6A, 0xE0, 0xA4);
@@ -38,7 +38,11 @@ struct Layout {
     bar: Bounds<Pixels>,
     bezel: Bounds<Pixels>,
     screen: Bounds<Pixels>,
+    scale: f32,
 }
+
+const PITCH: i32 = 10;
+const CELL: f32 = 8.0;
 
 pub fn paint(bounds: Bounds<Pixels>, preview: LampPreview, window: &mut Window) {
     window.paint_quad(fill(bounds, rgb(INK)));
@@ -48,23 +52,25 @@ pub fn paint(bounds: Bounds<Pixels>, preview: LampPreview, window: &mut Window) 
     let aspect = preview.aspect.clamp(1.2, 2.5);
     let rear = preview_gain(preview.rear_on, preview.rear_level);
     let layout = layout(bounds, aspect);
+    let sampler = RearSampler::new(preview, rear);
 
-    paint_wall_wash(bounds, &layout, preview, rear, window);
-    paint_monitor(&layout, kelvin, front, window);
-    paint_front_bar(layout.bar, kelvin, front, window);
+    paint_wall_wash(bounds, &layout, &sampler, rear, window);
+    paint_monitor(bounds, &layout, kelvin, front, window);
+    paint_front_bar(layout.bar, kelvin, front, layout.scale, window);
 }
 
 fn layout(canvas: Bounds<Pixels>, aspect: f32) -> Layout {
-    let pad = px(20.);
-    let bar_h = px(BAR_H);
-    let bezel = px(9.);
-    let gap = px(6.);
-    let wash = px(8.);
+    // 纯享模式下预览区会变高，按高度把灯条、边框和留白一起放大，避免镜头比例失衡。
+    let scale = (f32::from(canvas.size.height) / 160.0).clamp(1.0, 2.6);
+    let pad_top = px(46. * scale);
+    let bar_h = px(BAR_H * scale);
+    let bezel = px(10. * scale);
+    let gap = px(12. * scale);
 
-    let max_w = (canvas.size.width - pad * 2.).max(px(96.));
-    let top = pad + wash + bar_h + gap;
-    let visible = (canvas.size.height - top - px(8.)).max(px(40.));
-    let mut screen_h = visible / 0.42;
+    let max_w = (canvas.size.width - px(56.)).max(px(96.));
+    let screen_top = pad_top + bar_h + gap + bezel;
+    let visible = (canvas.size.height - screen_top - px(4.)).max(px(40.));
+    let mut screen_h = visible / 0.25;
     let mut screen_w = screen_h * aspect;
     if screen_w > max_w {
         screen_w = max_w;
@@ -72,7 +78,7 @@ fn layout(canvas: Bounds<Pixels>, aspect: f32) -> Layout {
     }
 
     let screen_x = canvas.center().x - screen_w / 2.;
-    let screen_y = canvas.origin.y + top;
+    let screen_y = canvas.origin.y + screen_top;
     let screen = Bounds {
         origin: point(screen_x, screen_y),
         size: size(screen_w, screen_h),
@@ -86,16 +92,14 @@ fn layout(canvas: Bounds<Pixels>, aspect: f32) -> Layout {
     };
     let bar_w = screen_w * 0.82;
     let bar = Bounds {
-        origin: point(
-            canvas.center().x - bar_w / 2.,
-            frame.origin.y - gap - bar_h + px(4.),
-        ),
+        origin: point(canvas.center().x - bar_w / 2., canvas.origin.y + pad_top),
         size: size(bar_w, bar_h),
     };
     Layout {
         bar,
         bezel: frame,
         screen,
+        scale,
     }
 }
 
@@ -107,11 +111,152 @@ fn preview_gain(on: bool, percent: f32) -> f32 {
     0.38 + (percent / 100.0).clamp(0.0, 1.0) * 0.62
 }
 
-/// 后置光打在灯条后面的墙上：沿灯条中心左右对称向上洗开。
+/// 后置光取色：把灯条上的动态效果按位置 t 映射成颜色。
+struct RearSampler {
+    preview: LampPreview,
+    rear: f32,
+    phase: f32,
+    beat: bool,
+    audio_gain: Option<f32>,
+}
+
+impl RearSampler {
+    fn new(preview: LampPreview, rear: f32) -> Self {
+        let phase = match preview.rear {
+            RearLook::Audio => audio_color_phase(),
+            _ => preview.phase,
+        };
+        let beat = matches!(preview.rear, RearLook::Audio) && preview.audio_beat;
+        let audio_gain = match preview.rear {
+            RearLook::Audio => Some(chase_audio_gain(audio_preview_gain(
+                preview.audio_rms,
+                preview.audio_loud,
+            ))),
+            _ => None,
+        };
+        Self {
+            preview,
+            rear,
+            phase,
+            beat,
+            audio_gain,
+        }
+    }
+
+    fn sample(&self, t: f32) -> Rgb {
+        let color = if self.beat {
+            beat_column(self.phase, self.preview.audio_length)
+        } else {
+            match self.audio_gain {
+                Some(gain) => audio_color(self.phase, gain),
+                None => rear_rgb(
+                    self.preview.rear,
+                    t,
+                    self.phase,
+                    self.preview.audio_loud,
+                    self.preview.audio_rms,
+                ),
+            }
+        };
+        let color = vivid(color);
+        color.scale(0.72 + self.rear * 0.38)
+    }
+}
+
+/// 后置光在深色背景上要更艳一点，把灰调的颜色往饱和度上推。
+fn vivid(color: Rgb) -> Rgb {
+    let (h, s, v) = color.hsv();
+    if s < 0.02 {
+        return color;
+    }
+    let s = (s * 1.35 + 0.06).min(1.0);
+    let v = (v * 1.08).min(1.0);
+    Rgb::from_hsv(h, s, v)
+}
+
+fn now_secs() -> f32 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
+fn hash01(cx: i32, cy: i32) -> f32 {
+    let mut x = (cx as u32).wrapping_mul(0x9E37_79B1) ^ (cy as u32).wrapping_mul(0x85EB_CA77);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    (x & 0xFFFF) as f32 / 65536.0
+}
+
+/// 用抖动把亮度打散成像素格；每格有自己的节奏，不断地浮现又隐去。
+fn paint_cell(
+    origin: Point<Pixels>,
+    cx: i32,
+    cy: i32,
+    color: u32,
+    alpha: f32,
+    window: &mut Window,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.004 {
+        return;
+    }
+    let piece = Bounds {
+        origin: point(
+            origin.x + px((cx * PITCH) as f32),
+            origin.y + px((cy * PITCH) as f32),
+        ),
+        size: size(px(CELL), px(CELL)),
+    };
+    window.paint_quad(fill(piece, tone(color, alpha)));
+}
+
+/// 两个大尺度慢波交错推移，各自带着一片密集星点扫过画面。
+fn wave_field(cx: i32, cy: i32, t: f32) -> f32 {
+    let x = cx as f32;
+    let y = cy as f32;
+    let wave_a = (x * 0.045 + y * 0.032 - t * 0.14).sin();
+    let wave_b = (x * 0.036 - y * 0.042 + t * 0.10 + 1.9).sin();
+    let drift = (x * 0.018 + y * 0.020 - t * 0.05 + 0.6).sin();
+    // 值域压在 0.48 以上：始终保留半幅星点，波谷也绝不会空掉。
+    let raw = 0.5 + 0.5 * wave_a.max(wave_b);
+    (0.48 + 0.50 * raw + 0.04 * drift).clamp(0.0, 1.0)
+}
+
+fn dither_cell(
+    origin: Point<Pixels>,
+    cx: i32,
+    cy: i32,
+    intensity: f32,
+    color: u32,
+    peak: f32,
+    window: &mut Window,
+) {
+    if intensity <= 0.01 {
+        return;
+    }
+    let h = hash01(cx, cy);
+    let wave = wave_field(cx, cy, now_secs());
+    // 波峰处成片连在一起，波谷仍然保留一片较稀的星点，不会整片暗下去。
+    let thresh = 0.22 + h * 0.50;
+    let vis = ((wave - thresh) / 0.36).clamp(0.0, 1.0);
+    if vis <= 0.001 {
+        return;
+    }
+    let fade = vis * vis * (3.0 - 2.0 * vis);
+    // 连续透明度 + 每格独立的微亮度噪声，不用有序抖动，避免周期性空洞。
+    let noise = 0.78 + 0.22 * hash01(cx + 131, cy + 977);
+    let alpha = (intensity * peak * fade * (0.6 + 0.4 * wave) * noise).clamp(0.0, 1.0);
+    if alpha <= 0.004 {
+        return;
+    }
+    paint_cell(origin, cx, cy, color, alpha, window);
+}
+
+/// 后置光打在灯条后面的墙上：以灯条为中心向上/向两侧晕开，由抖动像素组成。
 fn paint_wall_wash(
     canvas: Bounds<Pixels>,
     layout: &Layout,
-    preview: LampPreview,
+    sampler: &RearSampler,
     rear: f32,
     window: &mut Window,
 ) {
@@ -119,141 +264,189 @@ fn paint_wall_wash(
         return;
     }
 
-    let phase = match preview.rear {
-        RearLook::Audio => audio_color_phase(),
-        _ => preview.phase,
-    };
-    let beat = matches!(preview.rear, RearLook::Audio) && preview.audio_beat;
-    let audio_gain = match preview.rear {
-        RearLook::Audio => Some(chase_audio_gain(audio_target_gain(
-            preview.audio_rms,
-            preview.audio_loud,
-        ))),
-        _ => None,
-    };
-    let sample = |t: f32| {
-        let color = if beat {
-            beat_column(phase, preview.audio_length)
+    let cols = (f32::from(canvas.size.width) / PITCH as f32).floor() as i32;
+    let rows = (f32::from(canvas.size.height) / PITCH as f32).floor() as i32;
+    let origin = canvas.origin;
+    let ox = f32::from(origin.x);
+    let oy = f32::from(origin.y);
+    let mid = f32::from(layout.bar.center().x) - ox;
+    let bar_cy = f32::from(layout.bar.center().y) - oy;
+    let bar_x = f32::from(layout.bar.origin.x) - ox;
+    let bar_w = f32::from(layout.bar.size.width);
+    let scale = layout.scale;
+    let above = bar_cy + 4.0 * scale;
+    let below = 46.0 * scale;
+    let span = bar_w * 1.42;
+    let bezel_x = f32::from(layout.bezel.origin.x) - ox;
+    let bezel_y = f32::from(layout.bezel.origin.y) - oy;
+    let bezel_w = f32::from(layout.bezel.size.width);
+
+    for cy in 0..rows {
+        let ymid = cy as f32 * PITCH as f32 + PITCH as f32 / 2.0;
+        if ymid > bar_cy + below {
+            break;
+        }
+        let fy = if ymid <= bar_cy {
+            (1.0 - (bar_cy - ymid) / above).max(0.0).powf(1.9)
         } else {
-            match audio_gain {
-                Some(gain) => audio_color(phase, gain),
-                None => rear_rgb(
-                    preview.rear,
-                    t,
-                    phase,
-                    preview.audio_loud,
-                    preview.audio_rms,
-                ),
+            (1.0 - (ymid - bar_cy) / below).max(0.0).powf(2.4) * 0.8
+        };
+        if fy <= 0.001 {
+            continue;
+        }
+        for cx in 0..cols {
+            let xmid = cx as f32 * PITCH as f32 + PITCH as f32 / 2.0;
+            let dx = (xmid - mid).abs() / (span / 2.0);
+            if dx >= 1.0 {
+                continue;
             }
-        };
-        color.scale(0.55 + rear * 0.45)
+            let fx = (1.0 - dx).powf(1.5);
+            // 灯体后面的墙被显示器挡住，只让两侧透出一点。
+            let in_monitor =
+                xmid > bezel_x - 2.0 && xmid < bezel_x + bezel_w + 2.0 && ymid > bezel_y - 1.0;
+            if in_monitor {
+                continue;
+            }
+            let lamp_t = ((xmid - bar_x) / bar_w).clamp(0.0, 1.0);
+            let color = sampler.sample(lamp_t).packed();
+            let intensity = fy * fx * (0.52 + rear * 0.66);
+            dither_cell(origin, cx, cy, intensity, color, 0.95, window);
+        }
+    }
+}
+
+fn paint_monitor(
+    canvas: Bounds<Pixels>,
+    layout: &Layout,
+    kelvin: u32,
+    front: f32,
+    window: &mut Window,
+) {
+    let bezel = layout.bezel;
+    window.paint_quad(fill(bezel, rgb(0x0B0B0F)));
+    let top_strip = Bounds {
+        origin: bezel.origin,
+        size: size(bezel.size.width, px(1.)),
     };
-    let mid = layout.bar.center().x;
-    let bar_w = layout.bar.size.width;
-    let bottom = layout.bar.origin.y + layout.bar.size.height * 0.45;
-    let top = canvas.origin.y + px(6.);
-    let rise = (bottom - top).max(px(8.));
+    window.paint_quad(fill(top_strip, rgb(0x1B1B22)));
+    let left_strip = Bounds {
+        origin: point(bezel.origin.x, bezel.origin.y + px(1.)),
+        size: size(px(1.), bezel.size.height - px(1.)),
+    };
+    window.paint_quad(fill(left_strip, rgb(0x131318)));
+    let right_strip = Bounds {
+        origin: point(
+            bezel.origin.x + bezel.size.width - px(1.),
+            bezel.origin.y + px(1.),
+        ),
+        size: size(px(1.), bezel.size.height - px(1.)),
+    };
+    window.paint_quad(fill(right_strip, rgb(0x15151B)));
+    window.paint_quad(fill(layout.screen, rgb(0x07070A)));
 
-    let cols = 15;
-    let layers = 8;
-    for layer in 0..layers {
-        let lt = layer as f32 / (layers as f32 - 1.0).max(1.0);
-        let y = bottom - rise * (0.12 + lt * 0.88);
-        let h = (rise / layers as f32) * 1.7;
-        let flare = px(lt * 16.0);
-        let span = bar_w + flare * 2.;
-        let alpha = (1.0 - lt).powf(1.15) * (0.16 + rear * 0.28);
-        let col_w = span / cols as f32;
+    let ox = f32::from(canvas.origin.x);
+    let oy = f32::from(canvas.origin.y);
+    let screen_x = f32::from(layout.screen.origin.x) - ox;
+    let screen_y = f32::from(layout.screen.origin.y) - oy;
+    let screen_w = f32::from(layout.screen.size.width);
+    let screen_h = f32::from(layout.screen.size.height);
 
-        for i in 0..cols {
-            let u = (i as f32 + 0.5) / cols as f32;
-            let cx = mid - span / 2. + span * u;
-            let lamp_t = ((cx - (mid - bar_w / 2.)) / bar_w).clamp(0.0, 1.0);
+    if front > 0.01 {
+        let canvas_h = f32::from(canvas.size.height);
+        let wash_h = (screen_h * 0.64).min(canvas_h - screen_y).max(0.0);
+        let cols = (screen_w / PITCH as f32).floor() as i32;
+        let rows = (wash_h / PITCH as f32).ceil() as i32;
+        let grid_x = screen_x + (screen_w - cols as f32 * PITCH as f32) / 2.0;
+        let grid_origin = point(canvas.origin.x + px(grid_x), canvas.origin.y + px(screen_y));
+        let grid_w = cols as f32 * PITCH as f32;
+        for cy in 0..rows {
+            let ymid = cy as f32 * PITCH as f32 + PITCH as f32 / 2.0;
+            let t = (ymid / wash_h).clamp(0.0, 1.0);
+            let fy = (1.0 - t).powf(2.6);
+            for cx in 0..cols {
+                let xmid = cx as f32 * PITCH as f32 + PITCH as f32 / 2.0;
+                let u = xmid / grid_w;
+                let hx = 0.70 + 0.30 * (-((u - 0.5).powi(2)) / 0.07).exp();
+                let intensity = fy * hx * (0.30 + front * 0.66);
+                dither_cell(grid_origin, cx, cy, intensity, kelvin, 0.58, window);
+            }
+        }
+
+        // 显示器顶边被灯条打亮的一排像素块。
+        let n = 16;
+        let scale = layout.scale;
+        let bezel_w = f32::from(bezel.size.width);
+        let rim_w = bezel_w - 20.0 * scale;
+        let bezel_x = f32::from(bezel.origin.x) - ox;
+        let bezel_y = f32::from(bezel.origin.y) - oy;
+        for i in 0..n {
+            let u = (i as f32 + 0.5) / n as f32;
+            let a = (0.05 + 0.26 * front) * (std::f32::consts::PI * u).sin().max(0.0).powf(1.2);
+            if a <= 0.025 {
+                continue;
+            }
+            let x = bezel_x + 10.0 * scale + rim_w * i as f32 / n as f32;
             let piece = Bounds {
-                origin: point(cx - col_w * 0.62, y),
-                size: size(col_w * 1.24, h),
+                origin: point(px(ox + x), px(oy + bezel_y)),
+                size: size(px(rim_w / n as f32 - 1.0), px(1.)),
             };
-            window.paint_quad(
-                fill(piece, tone(sample(lamp_t).packed(), alpha)).corner_radii(h * 0.55),
-            );
+            window.paint_quad(fill(piece, tone(kelvin, a)));
         }
+
+        let hot = Bounds {
+            origin: point(px(ox + screen_x), px(oy + screen_y)),
+            size: size(px(screen_w), px(1.)),
+        };
+        window.paint_quad(fill(hot, tone(kelvin, 0.10 + 0.22 * front)));
     }
 }
 
-fn paint_monitor(layout: &Layout, kelvin: u32, front: f32, window: &mut Window) {
-    window.paint_quad(fill(layout.bezel, rgb(0x0A0A0C)));
-    window.paint_quad(fill(layout.screen, rgb(0x08080A)));
-
-    let fade_h = layout.screen.size.height;
-    let layers = 10;
-    for i in 0..layers {
-        let t = i as f32 / layers as f32;
-        let band = Bounds {
-            origin: point(layout.screen.origin.x, layout.screen.origin.y + fade_h * t),
-            size: size(layout.screen.size.width, fade_h / layers as f32 + px(1.)),
-        };
-        let hide = if t > 0.55 {
-            ((t - 0.55) / 0.45).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        window.paint_quad(fill(band, tone(INK, hide)));
-    }
-
+fn paint_front_bar(bar: Bounds<Pixels>, kelvin: u32, front: f32, scale: f32, window: &mut Window) {
     if front > 0.01 {
-        let wash_h = layout.screen.size.height * 0.42;
-        let layers = 12;
-        for i in 0..layers {
-            let t = i as f32 / (layers as f32 - 1.0);
-            let band = Bounds {
-                origin: point(
-                    layout.screen.origin.x,
-                    layout.screen.origin.y + wash_h * t * 0.92,
+        let layers = [
+            (34.0, 17.0, 0.028 + 0.030 * front),
+            (24.0, 12.0, 0.038 + 0.036 * front),
+            (15.0, 8.0, 0.052 + 0.046 * front),
+            (7.0, 4.5, 0.075 + 0.060 * front),
+        ];
+        for (ex, ey, a) in layers {
+            let ex = ex * scale;
+            let ey = ey * scale;
+            let halo = Bounds {
+                origin: point(bar.origin.x - px(ex), bar.origin.y - px(ey)),
+                size: size(
+                    bar.size.width + px(ex * 2.0),
+                    bar.size.height + px(ey * 2.0),
                 ),
-                size: size(layout.screen.size.width, (wash_h / layers as f32) * 1.8),
             };
-            let falloff = (1.0 - t).powf(2.1);
-            let alpha = (0.14 + front * 0.22) * falloff;
-            window.paint_quad(fill(band, tone(kelvin, alpha)));
+            window.paint_quad(fill(halo, tone(kelvin, a.clamp(0.0, 1.0))));
         }
     }
-}
 
-fn paint_front_bar(bar: Bounds<Pixels>, kelvin: u32, front: f32, window: &mut Window) {
-    if front > 0.01 {
-        let bloom = 4.0 + front * 10.0;
-        let halo = Bounds {
-            origin: point(bar.origin.x - px(bloom), bar.origin.y - px(bloom * 0.15)),
-            size: size(
-                bar.size.width + px(bloom * 2.0),
-                bar.size.height + px(12.0 + front * 22.0),
-            ),
-        };
-        window.paint_quad(fill(halo, tone(kelvin, 0.16 + front * 0.14)));
-    }
-    let left = lerp_rgb(0x3A2A1A, kelvin, 0.35);
-    let right = lerp_rgb(0x2A3340, kelvin, 0.35);
     let steps = 18;
+    let left = lerp_rgb(0xE8A060, kelvin, 0.45);
+    let mid = lerp_rgb(kelvin, 0xFFFFFF, 0.20);
+    let right = lerp_rgb(0x9FC4FF, kelvin, 0.45);
+    let lit = 0.42 + front * 0.58;
     for i in 0..steps {
-        let t = i as f32 / (steps - 1) as f32;
-        let mid = if t < 0.5 {
-            lerp_rgb(left, kelvin, t * 2.0)
+        let t = (i as f32 + 0.5) / steps as f32;
+        let grad = if t < 0.5 {
+            lerp_rgb(left, mid, t * 2.0)
         } else {
-            lerp_rgb(kelvin, right, (t - 0.5) * 2.0)
+            lerp_rgb(mid, right, (t - 0.5) * 2.0)
         };
+        let color = if front > 0.01 {
+            lerp_rgb(0x202026, grad, lit)
+        } else {
+            0x1C1C21
+        };
+        let x = bar.origin.x + bar.size.width * (i as f32 / steps as f32);
+        let w = (bar.size.width / steps as f32 - px(1.5)).max(px(1.));
         let piece = Bounds {
-            origin: point(
-                bar.origin.x + bar.size.width * (i as f32 / steps as f32),
-                bar.origin.y,
-            ),
-            size: size((bar.size.width / steps as f32).max(px(1.)), bar.size.height),
+            origin: point(x, bar.origin.y),
+            size: size(w, bar.size.height),
         };
-        let lit = if front > 0.01 {
-            lerp_rgb(0x2A2A2E, mid, 0.48 + front * 0.52)
-        } else {
-            0x2A2A2E
-        };
-        window.paint_quad(fill(piece, rgb(lit)));
+        window.paint_quad(fill(piece, rgb(color)));
     }
 }
 
@@ -455,7 +648,7 @@ fn beat_column(phase: f32, length: f32) -> Rgb {
     if length <= 0.02 {
         return Rgb::BLACK;
     }
-    audio_color(phase, 0.92)
+    audio_color(phase, 1.0)
 }
 
 /// 整条同色，颜色慢慢过渡；响度只改亮度。
@@ -469,6 +662,16 @@ fn audio_target_gain(rms: f32, loud: bool) -> f32 {
         0.12 + level * 0.88
     } else {
         level * 0.5
+    }
+}
+
+/// 预览用的响度亮度：保留明亮的峰值，同时拉开安静到大声的亮度范围。
+fn audio_preview_gain(rms: f32, loud: bool) -> f32 {
+    let base = audio_target_gain(rms, loud);
+    if loud {
+        0.18 + 0.82 * base.powf(0.8)
+    } else {
+        0.06 + 0.70 * base.powf(0.9)
     }
 }
 
