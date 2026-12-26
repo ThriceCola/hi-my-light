@@ -107,7 +107,12 @@ pub fn frame(
                         window.start_window_resize(edge);
                         return;
                     }
-                    cx.stop_propagation();
+                    // Windows 下不要吞掉 MouseDown：gpui 的 start_window_move 在 Windows 上
+                    // 是空实现，标题栏要靠 WM_NCHITTEST 返回 HTCAPTION 后由 DefWindowProc
+                    // 接管 WM_NCLBUTTONDOWN 来原生拖动窗口。
+                    if !cfg!(windows) {
+                        cx.stop_propagation();
+                    }
                 })
                 .on_mouse_move(|_, _, cx| cx.stop_propagation())
                 .relative()
@@ -118,6 +123,7 @@ pub fn frame(
 }
 
 /// 标题栏拖动跟 Zed 一样：按下只记状态，移动才 `start_window_move`，避免点按钮也被拖走。
+/// Windows 上 gpui 的 `start_window_move` 是空实现，改由系统按 `HTCAPTION` 原生拖动。
 pub fn titlebar<T: TitleDrag + 'static>(
     controls: WindowControls,
     leading: impl IntoElement,
@@ -161,11 +167,19 @@ pub fn titlebar<T: TitleDrag + 'static>(
                 cx.notify();
             }
         }))
-        .on_click(|e, window, _| {
-            if e.is_right_click() {
-                window.show_window_menu(e.position());
-            } else if e.click_count() == 2 {
-                window.zoom_window();
+        // Windows 的拖动、双击最大化、右键系统菜单都由系统按 HTCAPTION 处理，
+        // 这里再挂 on_click 会和原生行为重复（原生拖动期间也收不到 MouseUp）。
+        .map(|el| {
+            if cfg!(windows) {
+                el
+            } else {
+                el.on_click(|e, window, _| {
+                    if e.is_right_click() {
+                        window.show_window_menu(e.position());
+                    } else if e.click_count() == 2 {
+                        window.zoom_window();
+                    }
+                })
             }
         })
         .child(leading)
